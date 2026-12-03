@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ditching the app: reversing the realme Buds T200 control protocol — Cobaltcub</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <nav>
+    <a href="../index.html" class="brand">Cobaltcub</a>
+    <div>
+      <a href="../writeups.html">Writeups</a>
+      <a href="../projects.html">Projects</a>
+      <a href="../links.html">Links</a>
+    </div>
+  </nav>
+
+  <main>
+    <article>
+      <h1>Ditching the app: reversing the realme Buds T200 control protocol</h1>
+
+      <blockquote>
+        <p>Project: <a href="https://github.com/cobaltcub/realme-buds-t200">realme-buds-t200</a> (Python, MIT). This is the long version of the repo README — with the parts that aren't in the repo: the web page and the Android app.</p>
+      </blockquote>
+
+      <h2>TL;DR (for non-technical readers)</h2>
+
+      <p>The realme Buds T200 earbuds can only be configured through the Realme Link app, and that app wants an account, a login, and a cloud round trip for every tap, even though the earbuds are physically connected to my phone over Bluetooth. I didn't think hardware I own should need somebody else's server to switch off noise cancelling. So I worked out the earbuds' private command language myself and built my own software on top of it.</p>
+
+      <p>In plain terms:</p>
+
+      <ul>
+        <li>Recorded the traffic between the official app and the earbuds, using a standard Android developer feature, and wrote my own parser to decode it.</li>
+        <li>Figured out the earbuds' hidden commands and documented them publicly: battery level, noise-cancellation modes, firmware info, the works.</li>
+        <li>Built three tools that use those commands — a command-line tool, an Android app, and a small web page. None of them need an account, a login, or the internet.</li>
+      </ul>
+
+      <p>If you're reading this as a recruiter: the transferable parts are protocol reverse engineering, parsing binary data, Bluetooth internals (HCI, RFCOMM, GATT), patient one-change-at-a-time debugging, and documenting research well enough that other people can actually build on it.</p>
+
+      <h2>The hardware (specs recap)</h2>
+
+      <table>
+        <thead>
+          <tr><th>Spec</th><th>realme Buds T200</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Driver</td><td>12.4 mm dynamic bass</td></tr>
+          <tr><td>Noise control</td><td>32 dB ANC + transparency mode</td></tr>
+          <tr><td>Bluetooth</td><td>5.4, multipoint (two devices at once)</td></tr>
+          <tr><td>Battery</td><td>up to 50 h with the case</td></tr>
+          <tr><td>Latency</td><td>45 ms</td></tr>
+          <tr><td>Rating</td><td>IP55</td></tr>
+          <tr><td>Mics</td><td>quad</td></tr>
+        </tbody>
+      </table>
+
+      <p>The marketing sheet isn't what mattered, though. Two other things did. My pair runs firmware <code>1.1.0.47</code>, so that's the only version anything below is verified against. And the Realme Link APK ships the Airoha SDK (<code>com.airoha.android.lib</code>), which told me the buds are an Airoha design. This was one of the most important clues.</p>
+
+      <h2>Why bother</h2>
+
+      <p>The T200 are good, cheap earbuds with one design decision I couldn't live with. Every control lives in Realme Link. Realme Link wants an account, so switching off noise cancelling on earbuds sitting thirty centimetres from me involves credentials on somebody else's server.</p>
+
+      <p>Goal, kept small on purpose: local, account-free control of my own earbuds.</p>
+
+      <h2>BLE</h2>
+
+      <p>I assumed BLE GATT going in, turns out I was wrong. The entire control channel is Classic Bluetooth SPP: RFCOMM channel 1, UUID <code>00001101-0000-1000-8000-00805f9b34fb</code>, riding along on the normal audio pairing, so the buds don't require any separate auth, handshake, or login. Open the SPP port and the buds just start answering.</p>
+
+      <p>That's the best possible news, because it means the buds behave like a serial port. Windows shows the paired buds as a COM port; on Linux it's <code>/dev/rfcomm0</code> after <code>rfcomm connect</code>. Bytes in, bytes out. As reverse-engineering targets go, you don't get friendlier than this.</p>
+
+      <h2>Step 1 — capture, then diff</h2>
+
+      <p>Android's <strong>Bluetooth HCI snoop log</strong> developer option records every HCI packet to <code>btsnoop_hci.log</code>. Turn it on, use Realme Link normally, pull the log (<code>adb shell bugreportz -p</code>, then dig through the zip for <code>FS/data/misc/bluetooth/logs/btsnoop_hci.log</code>).</p>
+
+      <p>The container format is easy: magic <code>btsnoop\x00</code>, H4 datalink <code>1002</code> — but the bytes I actually wanted were three layers down: HCI ACL → L2CAP → RFCOMM → UIH payloads. So I wrote <code>btsnoop_extract.py</code>: it walks the records, rebuilds that stream, and decodes every complete <code>aa</code> frame it finds, filterable by the buds' MAC.</p>
+
+      <p>Then I tried this: capture on, change <strong>one</strong> setting in Realme Link, capture off, diff. One setting, every time. I only replayed read-only frames against my own buds, and after each write I read the state back to make sure it took.</p>
+
+      <h2>Step 2 — the frame format</h2>
+
+      <p>Everything, in both directions, fits one shape:</p>
+
+<pre><code>AA | LEN | FLAG | 00 | CAT | SUB | SEQ | DLEN (u16le) | DATA</code></pre>
+
+      <ul>
+        <li>The command number is <code>CAT | (SUB &lt;&lt; 8)</code>. Battery query <code>0x0106</code> goes on the wire as <code>06 01</code>. Replies set bit 7 of <code>SUB</code>, so the answer comes back as <code>06 81</code> (<code>0x8106</code>).</li>
+        <li><code>FLAG</code> is <code>0x00</code> for commands/replies, <code>0x08</code> for things the buds send without being asked (battery pushes on <code>0x0204</code>).</li>
+        <li><code>SEQ</code> is whatever the host picks, echoed back. Free correlation ID.</li>
+        <li>No checksum. At all. Corrupted data just looks like some other valid frame.</li>
+      </ul>
+
+      <p>The length field is where I lost the most time. It's a <strong>LEB128 varint</strong>, not a byte. <code>LEN</code> equals <code>7 + len(DATA)</code> and counts everything after itself. Small frames never set the high bit, so the one-byte assumption works fine… until the settings table (<code>0x0401</code>) replied with a 165-byte payload. <code>LEN = 172</code>, which is <code>AC 01</code> on the wire, and the whole frame is 175 bytes. My first parser assumed one length byte and desynced on exactly the replies that carried the most information.</p>
+
+      <p>Battery query, real bytes from my unit:</p>
+
+<pre><code>aa 07 00 00 06 01 11 00 00        # 0x0106, seq 0x11, no payload</code></pre>
+
+      <p>The reply payload <code>00 03 02 3c 01 32 03 00</code> is three slot/percent pairs: <code>02:3c</code> → right 60%, <code>01:32</code> → left 50%, <code>03:00</code> → case 0%. ANC status works the same way — last byte of the reply is the mode, <code>0x08</code> = ANC on. Firmware is the friendliest of the lot: the payload is plain ASCII, <code>1, 2, 1.1.0.47, 2, 2, 1.1.0.47</code>.</p>
+
+      <p>And one write command to close the loop. ANC set (<code>0x0404</code>) takes three bytes, <code>01 01 &lt;mode&gt;</code> — <code>0x01</code> normal, <code>0x02</code> transparent, <code>0x08</code> ANC — and the buds ack with <code>0x8404</code> (<code>04 84</code> on the wire) plus a <code>00</code> status byte. Every controller I built sends the same 12 bytes: <code>aa 0a 00 00 04 04 01 03 00 01 01 &lt;mode&gt;</code>. I wrote that frame twice, once in Python and once in Kotlin, and they matched byte for byte. Small thing, but it means the spec table isn't lying.</p>
+
+      <h2>Step 3 — from frames to a tool</h2>
+
+      <p>After that the Python basically wrote itself. The repo:</p>
+
+<pre><code>t200/protocol.py       frame codec + verified command payloads
+t200/spp.py            Classic Bluetooth SPP transport (pyserial)
+t200/cli.py            python -m t200 ...
+btsnoop_extract.py     HCI snoop log decoder</code></pre>
+
+      <p>Commands verified on the T200:</p>
+
+      <table>
+        <thead>
+          <tr><th>Command</th><th>Meaning</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>0x0104</code></td><td>device info</td></tr>
+          <tr><td><code>0x0105</code></td><td>firmware versions</td></tr>
+          <tr><td><code>0x0106</code> / push <code>0x0204</code></td><td>battery — query / unsolicited push</td></tr>
+          <tr><td><code>0x0108</code></td><td>touch gesture map</td></tr>
+          <tr><td><code>0x010C</code></td><td>ANC status</td></tr>
+          <tr><td><code>0x0401</code></td><td>settings table (partially decoded)</td></tr>
+          <tr><td><code>0x0404</code></td><td>ANC set: <code>off</code> / <code>transparent</code> / <code>on</code></td></tr>
+          <tr><td><code>0x050E</code></td><td>heartbeat</td></tr>
+        </tbody>
+      </table>
+
+      <p>Real transcript from my buds:</p>
+
+<pre><code>$ python -m t200 status
+[*] ANC status
+[&gt;] aa0900000c011002000101
+RESP ANC status    seq=0x10 len=4  00010108
+mode=0x08 (ANC)
+[*] Battery
+[&gt;] aa0700000601110000
+RESP battery       seq=0x11 len=8  0003023c01320300
+right 60%  left 50%  case 0%
+[*] Firmware
+RESP firmware      seq=0x12 len=27  0002312c322c312e312e302e34372c322c322c312e312e302e3437
+1, 2, 1.1.0.47, 2, 2, 1.1.0.47</code></pre>
+
+      <p>One correction from live use: the buds do multipoint, and control frames go through fine even with the phone and the laptop both connected. Audio routing between the two is the buds' own business and doesn't affect whether a control frame is accepted.</p>
+
+      <p>The codec and the CLI are what's in the repo. Two more things grew out of this work and aren't: a web page and an Android app.</p>
+
+      <h2>The web page</h2>
+
+      <p>A browser can't open an RFCOMM socket since Web Serial is USB-only, Web Bluetooth speaks GATT. So the browser doesn't do the talking. <code>realme_t200_web.py</code> is ~220 lines of Python, stdlib except for pyserial, and it owns the buds' COM port; the page it serves is just buttons. Three big ones on a dark background that POST to <code>/api/mode</code>, a status line that shows the raw ACK hex (when something fails I want to see <em>what</em> failed, not just "error"), and a <code>/api/status</code> poll every 5 seconds to keep the active mode highlighted.</p>
+
+      <p>The protocol work is all server-side. It finds the buds' COM port by looking for their MAC plus <code>1101</code> (the SPP short UUID) in the port's hardware ID, falling back to <code>COM4</code>. A button press opens the port, writes the 12-byte frame, and waits up to 2.5 s for an ACK that gets validated byte by byte: starts with <code>AA</code>, at least 10 bytes, carries <code>04 84</code> (the <code>0x8404</code> reply), status byte <code>00</code>. If the reply looks weird, the UI says the mode may still have changed and to "listen for the thump" — the buds audibly clunk when ANC switches, and honestly that's as good as an ACK.</p>
+
+      <p>The server binds <code>0.0.0.0</code> and prints its LAN IPs at startup, so on the same WiFi my phone's browser controls the buds through the laptop. Away from the laptop the phone goes direct with the APK. Multipoint keeps both devices paired and streaming fine; it's just the SPP control port that acts like it wants one owner at a time, so every tool I built nags you to hand the buds over first.</p>
+
+      <p>The page picked up a second job along the way: <code>/api/app-version</code> and <code>/apk/latest</code> make it a tiny update server for the app. Version info comes straight out of <code>build.gradle</code>, the APK gets streamed with a proper <code>Content-Disposition</code>, and the app checks in and updates itself. The web page is its app store, basically.</p>
+
+      <h2>The APK</h2>
+
+      <p>The Android app (<code>com.example.t200anc</code> — Kotlin, plain XML views, minSdk 26) is stateless on purpose. Press a button and one background thread does the whole transaction: find the buds in the bonded list by name (<code>T200</code> first, then <code>realme</code>, then anything with <code>Buds</code>), cancel discovery so connecting is fast, open a <code>BluetoothSocket</code> with <code>createRfcommSocketToServiceRecord(SPP_UUID)</code>, write the 12-byte frame, read the ACK, close. The status line shows the ACK hex, so a failed tap is debuggable on the spot.</p>
+
+      <p>One lesson worth writing down: <code>BluetoothSocket</code> has no read timeout, and a blocking read hangs forever on silent buds. The buds do go quiet sometimes. So the app polls <code>inputStream.available()</code> against a 2.5-second deadline — the same trick as the web server's pyserial loop, because neither platform gives you anything better by default.</p>
+
+      <p>The app has no cloud and no third-party endpoints. Its only network traffic goes to my laptop, the updater from the last section. It calls <code>/api/app-version</code>, compares <code>versionCode</code> with what's installed, downloads <code>/apk/latest</code>, and hands the file to the system installer through a <code>FileProvider</code>, "install unknown apps" prompt and all.</p>
+
+      <h2>Dead ends (the part I wish someone else had published)</h2>
+
+      <ul>
+        <li><strong>RACE over SPP: silent.</strong> The Realme Link APK has <code>com.airoha.android.lib</code> in it — RACE, FOTA, MMI, flash-read, the whole kit — which made a firmware dump look like an afternoon of work. It was not an afternoon of work. RACE got no answer on any channel. A scan of the RFCOMM channels found only 1, 5 and 6 open, and channel 5 is broadcast-only: it spits <code>03 00</code> hello triples on connect and ignores everything you write to it.</li>
+        <li><strong>Pre-bond BLE GATT is a tease.</strong> Before bonding, the buds expose Google Fast Pair (<code>FE2C</code>) and a vendor service (<code>000008a4</code>) with a static identity blob. No Airoha MMI service (<code>5052494D-…</code>, <code>"PRIM"</code> in ASCII). The RACE-over-BLE path needs the bond first — which is exactly where this story picks back up.</li>
+        <li><strong>OTA is auth-walled, by design.</strong> The app calls <code>POST /api/v3/ota/checkUpdate</code> on <code>iot-{cn,in,eu,us}-ota.realme.com</code>, and the endpoint wants a HeyTap SSO session (<code>X-Authorization</code>, <code>otoken</code>). Anonymous requests get rejected. I didn't try to get around that.</li>
+        <li><strong>BLE identity trivia.</strong> Fast Pair advertises a rotating private address ending in <code>-GFP</code>. The main LE identity is one byte off the Classic MAC. And it only advertises while Classic is disconnected. Fun for fingerprinting; not much else.</li>
+      </ul>
+
+      <h2>RACE, take two: bond first</h2>
+
+      <p>Bonding is what the repo notes didn't have yet. Bond the buds' LE side once in the phone's Bluetooth settings and the Airoha MMI service shows up. The UUIDs are practically a confession: <code>5052494D-2DAB-0341-6972-6F6861424C45</code> spells <code>PRIM</code> + <code>irohaBLE</code> in ASCII, with a write characteristic <code>43484152-…3241-…</code> (<code>CHAR</code>) and a notify one at <code>…3141…</code>. My unit's LE address ends in <code>BC:7D</code> where the Classic side ends in <code>BC:28</code> — the one-byte difference the research notes mentioned, except now it's actually useful, because it's how you find the right device to bond.</p>
+
+      <p>The app grew a second screen for this: <code>RaceGattActivity</code>, a firmware recon console. Connect with <code>TRANSPORT_LE</code>, discover services, request MTU 517, subscribe to notifications through the CCCD, then speak RACE: <code>05 &lt;type&gt; &lt;len16LE&gt; &lt;id16LE&gt; &lt;payload&gt;</code>. Commands go out as type <code>0x5A</code>; answers come back as <code>5B</code>/<code>5D</code>, and they can arrive split across several notifications, so the parser reassembles by the length in the header. Four buttons for the interesting ids:</p>
+
+      <ul>
+        <li><code>GetBuildInfo</code> (<code>0x1E08</code>) — the answer carries ASCII software version, build time and hardware revision at fixed offsets, and the parser digs them out</li>
+        <li><code>GetFwInfo</code> (<code>0x1C09</code>)</li>
+        <li><code>GetDumpAddress</code> (<code>0x1E02</code>)</li>
+        <li><code>FlashRead</code> (<code>0x0403</code>) — 1–16 pages from a flash address, default <code>0x08000000</code></li>
+      </ul>
+
+      <p>There's a raw box for sending whatever RACE id I feel like poking, and every TX/RX gets hex-dumped with timestamps into an on-screen log that can save itself to a file.</p>
+
+      <p>RACE over SPP: silent. RACE over post-bond GATT: answers. Same chip, same firmware, wrong doorbell the first time.</p>
+
+      <h2>Limitations and future work</h2>
+
+      <p>Everything above is one model, one firmware (<code>1.1.0.47</code>). Other realme/OPPO buds probably share the <code>aa</code> protocol — the frame shape looks generic — but every command is unverified until you've tried it on your own pair. The settings table (<code>0x0401</code>) is only partly decoded. Beyond ANC (<code>0x0404</code>) I haven't verified any writes; gesture remapping and EQ are the obvious next ones.</p>
+
+      <p>The RACE console opened the firmware door without walking through it. <code>FlashRead</code> can pull pages, but a real dump means walking the flash map chunk by chunk, and the MMI id space is much bigger than the four ids I use — <code>0x1E08</code>, <code>0x1C09</code>, <code>0x1E02</code>, <code>0x0403</code> are four out of dozens. Two things I'd like to answer someday: does the <code>aa</code> control protocol also work over the post-bond MMI channel? (If yes, Web Bluetooth could do all of this, no laptop needed.) And can the auth-walled OTA metadata be reached through the buds' own FOTA path instead of realme's servers? Then the usual wish list: a reconnecting daemon that feeds battery levels into Home Assistant, a per-model compatibility table, and turning <code>docs/PROTOCOL.md</code> into the reference I wish I'd had.</p>
+
+      <h2>Try it</h2>
+
+      <p>Requirements: Python 3.10+, <code>pyserial</code>, buds paired and connected for audio; Windows COM port or <code>/dev/rfcomm0</code>.</p>
+
+<pre><code>python -m venv .venv &amp;&amp; .venv\Scripts\activate
+pip install -r requirements.txt
+python -m t200 ports
+python -m t200 status --mac AA:BB:CC:DD:EE:FF
+python -m t200 anc on --mac AA:BB:CC:DD:EE:FF
+python realme_t200_web.py        # browser UI on :8765 (not in the repo — yet)</code></pre>
+
+      <p>Repo: <a href="https://github.com/cobaltcub/realme-buds-t200">github.com/cobaltcub/realme-buds-t200</a> (MIT). Full protocol spec in <a href="https://github.com/cobaltcub/realme-buds-t200/blob/main/docs/PROTOCOL.md">docs/PROTOCOL.md</a>, research notes and dead ends in <a href="https://github.com/cobaltcub/realme-buds-t200/blob/main/docs/NOTES.md">docs/NOTES.md</a>.</p>
+    </article>
+
+    <p class="social-row" style="margin-top: 1.5rem;">
+      <a href="../writeups.html">← All writeups</a>
+      <a href="https://github.com/cobaltcub/realme-buds-t200">Code on GitHub</a>
+    </p>
+  </main>
+
+  <footer>
+    &copy; Cobaltcub
+  </footer>
+</body>
+</html>

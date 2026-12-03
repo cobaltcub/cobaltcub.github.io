@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Letting an AI agent drive Process Monitor — Cobaltcub</title>
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <nav>
+    <a href="../index.html" class="brand">Cobaltcub</a>
+    <div>
+      <a href="../writeups.html">Writeups</a>
+      <a href="../projects.html">Projects</a>
+      <a href="../links.html">Links</a>
+    </div>
+  </nav>
+
+  <main>
+    <article>
+      <h1>Letting an AI agent drive Process Monitor</h1>
+
+      <p class="alias"><em>One UAC prompt per boot, and your AI agent can run Procmon end to end.</em></p>
+
+      <h2>The short version, for non-technical readers</h2>
+
+      <p>Process Monitor is Microsoft's free tool that records everything a program does on Windows: every file it opens, every registry key it touches, every network connection. I do security research and I wanted my AI coding assistant to be able to run Procmon by itself, but I couldn't find a good open-source way to make that happen. So I decided to build this: here you type your password once per reboot, and after that the AI can record a program's behavior, export the results, and hunt for suspicious patterns on its own. The AI never gets admin rights at any point.</p>
+
+      <h2>Why I built it</h2>
+
+      <p>I do most of my research with OpenCode. It can run shell commands, edit files, and reason about what it sees. That covers a lot, but a huge amount of Windows research starts with a Procmon capture. If I want to know whether an installer drops a DLL somewhere it shouldn't, or whether a binary is a DLL hijack candidate, the answer is in Procmon.</p>
+
+      <p>Procmon has a command line, so in theory I could just tell the agent to run it. In practice it fights you the whole way, and I couldn't find an open-source MCP server that handled it properly. So I wrote one: <a href="https://github.com/cobaltcub/ProcmonMCP">ProcmonMCP</a>.</p>
+
+      <h2>The problem: elevation</h2>
+
+      <p>Procmon is hard to script for one main reason. Its kernel driver requires an elevated process, and the MCP server spawned by the agent inherits the agent's own integrity level. My agent runs at Medium integrity (a normal non-admin process), so the MCP server does too. It can launch <code>Procmon64.exe</code> just fine, but the driver load fails and you get nothing.</p>
+
+      <p>Running the MCP server itself as admin makes things worse, not better. Then the LLM effectively holds an admin shell, and I really don't want an autonomous process with that kind of power.</p>
+
+      <h2>How it works</h2>
+
+      <p>So I split the job into two processes:</p>
+
+<pre><code>┌──────────────────────────┐    HTTP 127.0.0.1 + bearer token
+│ MCP client (Medium)      │    ┌──────────────────────────────┐
+│  └─ procmon-mcp (Medium) │───▶│ daemon (High)                │
+│      stdio MCP server    │    │  └─ Procmon64.exe + driver   │
+└──────────────────────────┘    └──────────────────────────────┘</code></pre>
+
+      <p>The daemon is the only elevated piece. You start it once per boot (a <code>.bat</code> launcher, or an opt-in logon task), and it owns Procmon completely: start, stop, export.</p>
+
+      <p>The MCP server runs at the agent's normal integrity level. All it does is validate requests and forward them to the daemon over loopback, authenticated with a bearer token. No admin shell, no custom service, no driver of my own.</p>
+
+      <p>One UAC prompt per boot, and after that the agent can run the whole loop by itself: start a capture, exercise the target with its own shell, stop, export to CSV, query, rank candidates.</p>
+
+      <h2>The tools</h2>
+
+      <p>Eight tools, built around a state machine where a capture is idle, capturing, or stopped:</p>
+
+      <table>
+        <thead>
+          <tr><th>Tool</th><th>What it does</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>procmon_status</code></td><td>Current state, active preset, disk usage. Call this first.</td></tr>
+          <tr><td><code>procmon_start</code></td><td>Begin a capture with a filter preset and a backing file name.</td></tr>
+          <tr><td><code>procmon_stop</code></td><td>Terminate the capture.</td></tr>
+          <tr><td><code>procmon_save</code></td><td>Export the stopped capture as CSV, XML, or a <code>.pml</code> copy.</td></tr>
+          <tr><td><code>procmon_query</code></td><td>Filter the saved CSV by process, path, operation, or result. Paged, up to 5000 rows at a time.</td></tr>
+          <tr><td><code>procmon_analyze</code></td><td>Rank suspicious patterns into a candidate list.</td></tr>
+          <tr><td><code>procmon_set_filter</code></td><td>Change the preset for the next capture.</td></tr>
+          <tr><td><code>procmon_cleanup</code></td><td>Delete old captures, keeping the N newest. Dry run by default.</td></tr>
+        </tbody>
+      </table>
+
+      <p><code>procmon_analyze</code> is the interesting one. It reads through the capture and ranks missing DLL and EXE loads, denied writes, and writes to persistence or system paths. The output is a list of candidates with a process, path, hit count, and reasons, and the agent can work through it.</p>
+
+      <p>Every tool returns the same envelope: <code>ok</code> plus data, or an error with a code, message, and hint. That sounds boring, but it matters a lot when the caller is an LLM. When an export would be over 200 MB, the agent gets <code>EXPORT_TOO_LARGE</code> with a hint instead of a truncated mystery, and it can actually recover.</p>
+
+      <h2>Filters</h2>
+
+      <p>Writing Procmon filters from memory is fiddly, and an LLM doing it tends to produce garbage. So the server ships three presets instead, plus <code>none</code> if you genuinely want everything:</p>
+
+      <ul>
+        <li><code>hijack-privesc</code> (the default): NOT FOUND and DENIED results on .dll and .exe paths. For DLL hijack and privilege escalation triage.</li>
+        <li><code>installer</code>: file writes by msiexec and setup processes. For installer and update flows.</li>
+        <li><code>dll-planting</code>: Load Image events on .dll paths that weren't found. For phantom DLL loads.</li>
+      </ul>
+
+      <p>The presets are <code>.pmc</code> files generated locally, with a SHA-256 manifest, and there is no upload endpoint. The agent can only pick from filters already on disk. Filtered events also stay in the <code>.pml</code> unless you explicitly ask to drop them, so a bad preset doesn't destroy data.</p>
+
+      <h2>The security side</h2>
+
+      <p>Since the whole reason this exists is to hand Procmon to an autonomous agent, I spent more time hardening the daemon than on anything else in the codebase:</p>
+
+      <ul>
+        <li>The daemon binds to 127.0.0.1 only. No host override, no CORS, no auth-off mode.</li>
+        <li>A 256-bit token is generated per boot and stored in AppData with user-only ACLs. Comparisons use <code>timingSafeEqual</code>, and a missing or wrong token gets a 401.</li>
+        <li>Procmon is spawned with an argument array against a fixed allowlist of binaries and flags. No shell strings anywhere.</li>
+        <li>Capture names are bare filenames validated with a regex and resolved inside the capture directory. Nothing can point the daemon at another path.</li>
+        <li>Both sides validate input with the same zod schemas from a shared package.</li>
+        <li>Backing files are capped by <code>PROCMON_MAX_BACKING_MB</code> (2 GB by default) and the daemon refuses to start with less than 512 MB free.</li>
+      </ul>
+
+      <p>If you forget to elevate it, the daemon exits with <code>NOT_ELEVATED</code> instead of limping along half broken.</p>
+
+      <h2>What a session looks like</h2>
+
+      <p>With OpenCode I just say something like "capture this installer and look for hijack candidates". The agent calls <code>procmon_status</code> to confirm the daemon is up, starts a capture with the <code>installer</code> preset, runs the installer through its own shell, stops, saves a CSV, then runs analyze. Top of the ranked list might be:</p>
+
+<pre><code>vulnapp.exe  C:\Program Files\Acme\helper.dll  2x  missing-binary, system-path</code></pre>
+
+      <p>From there it can run <code>procmon_query</code> with <code>pathContains: "helper.dll"</code> to pull the raw events and see exactly what happened.</p>
+
+      <p>One thing I decided early: analyze returns leads, not findings. A missing DLL in a system path is where I start checking directory ACLs, not where a vulnerability report ends. The tool output says so, and the agent's summary says so too.</p>
+
+      <h2>Where it stands</h2>
+
+      <p>v0.1.0, MIT licensed, Windows 10 and 11, Node 22 or newer. There's an 11-test unit suite, an end-to-end script (<code>scripts/E2E-Capture.ps1</code>) that I've run against Procmon 4.01, and separate load tests for the three presets.</p>
+
+      <p>Right now only CSV is queryable. XML export works, but you can't query it yet, and live tailing of the <code>.pml</code> is on the roadmap.</p>
+
+      <p>The code is a small monorepo: <code>packages/daemon</code>, <code>packages/mcp</code>, <code>packages/shared</code>, plus <code>presets</code>, <code>scripts</code>, <code>tests</code>, and <code>docs</code>. Adding a tool touches four places: a schema, a daemon handler, the tool description, and a test. I like that ratio.</p>
+
+      <p>Setup docs and sample client configs for OpenCode, Claude Desktop, and VS Code are in the repo: <a href="https://github.com/cobaltcub/ProcmonMCP">github.com/cobaltcub/ProcmonMCP</a>.</p>
+    </article>
+
+    <p class="social-row" style="margin-top: 1.5rem;">
+      <a href="../writeups.html">← All writeups</a>
+      <a href="https://github.com/cobaltcub/ProcmonMCP">Code on GitHub</a>
+    </p>
+  </main>
+
+  <footer>
+    &copy; Cobaltcub
+  </footer>
+</body>
+</html>
